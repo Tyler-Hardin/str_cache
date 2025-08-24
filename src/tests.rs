@@ -1,0 +1,344 @@
+use super::*;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+// Helper: count linked chunks in the arena.
+fn count_chunks(arena: &StringArena) -> usize {
+    let mut n = 0usize;
+    let mut cur = arena.head;
+    loop {
+        n += 1;
+        let c = unsafe { &*cur };
+        let next = c.next.load(Ordering::Acquire);
+        if next.is_null() { break; }
+        cur = next;
+    }
+    n
+}
+
+// Helper: sum total capacity (bytes) across chunks.
+fn total_chunk_bytes(arena: &StringArena) -> usize {
+    let mut sum = 0usize;
+    let mut cur = arena.head;
+    loop {
+        let c = unsafe { &*cur };
+        sum += c.cap;
+        let next = c.next.load(Ordering::Acquire);
+        if next.is_null() { break; }
+        cur = next;
+    }
+    sum
+}
+
+// Helper: count segments in the jagged table and collect capacities.
+fn segment_caps(table: &JaggedTable) -> Vec<usize> {
+    let mut caps = Vec::new();
+    table.for_each_segment(|s| caps.push(s.cap));
+    caps
+}
+
+#[test]
+fn arena_basic_append_and_resolve_zero_copy() {
+    let arena = StringArena::with_first_pages(1);
+    let h1 = arena.append("hello".as_bytes());
+    let h2 = arena.append("world".as_bytes());
+
+    unsafe {
+        let s1 = arena.get(h1);
+        let s2 = arena.get(h2);
+        assert_eq!(s1, "hello");
+        assert_eq!(s2, "world");
+    }
+
+    // Append duplicate and ensure pointer equality (same bytes region not guaranteed,
+    // but interner would ensure dedup; here the arena only appends).
+    let h3 = arena.append("hello".as_bytes());
+    unsafe {
+        let s1 = arena.get(h1);
+        let s3 = arena.get(h3);
+        assert_eq!(s1, s3);
+        // They are distinct copies in the arena (no dedupe at arena layer); ptrs differ.
+        assert!(!std::ptr::eq(s1.as_ptr(), s3.as_ptr()));
+    }
+}
+
+#[test]
+fn arena_grows_by_pages_rule_and_min_pages_for_large_string() {
+    let arena = StringArena::with_first_pages(1);
+    let ps = arena.page_sz;
+
+    // Fill almost one page, then force growth with a write that doesn't fit.
+    let big1 = vec![b'a'; ps - 8];
+    let _ = arena.append(&big1);
+    assert_eq!(count_chunks(&arena), 1);
+
+    // This write won't fit into remaining few bytes -> triggers new chunk.
+    let trigger = vec![b'b'; ps / 4];
+    let _ = arena.append(&trigger);
+    assert_eq!(count_chunks(&arena), 2);
+
+    // Verify the second chunk pages == ceil(prev_pages*1.5) where prev_pages = 1 -> ceil(1.5)=2
+    // Head chunk is 1 page; next should be 2 pages.
+    let cur = arena.head;
+    let c0 = unsafe { &*cur };
+    assert_eq!(c0.cap / ps, 1);
+    let c1_ptr = c0.next.load(Ordering::Acquire);
+    let c1 = unsafe { &*c1_ptr };
+    assert_eq!(c1.cap / ps, 2);
+
+    // Now append a string larger than a single page to ensure min_pages override.
+    let huge = vec![b'X'; ps * 3 + ps / 2]; // > 3 pages
+    let h = arena.append(&huge);
+
+    // The handle should point into a NEW chunk that is at least ceil(len/page_sz) pages.
+    // Walk to tail chunk (last).
+    let mut last = arena.head;
+    loop {
+        let n = unsafe { &*last }.next.load(Ordering::Acquire);
+        if n.is_null() { break; }
+        last = n;
+    }
+    let last_ref = unsafe { &*last };
+    assert!(last_ref.cap >= huge.len());
+    // And it should be >= 4 pages (since huge ~ 3.5 pages)
+    assert!(last_ref.cap / ps >= 4);
+
+    unsafe {
+        let s = arena.get(h);
+        assert_eq!(s.as_bytes().len(), huge.len());
+        // Sanity check contents.
+        assert!(s.as_bytes().iter().all(|&b| b == b'X'));
+    }
+
+    // Total capacity increased as expected.
+    assert!(total_chunk_bytes(&arena) >= ps * (1 + 2 + 4));
+}
+
+#[test]
+fn interner_basic_dedup_and_get() {
+    let interner = LockFreeInterner::with_capacity(1 /* pages */, 64 /* first seg cap */);
+    assert!(interner.get("alpha").is_none());
+
+    let h1 = interner.intern("alpha");
+    let h2 = interner.intern("alpha");
+    let h3 = interner.get("alpha").expect("should exist after insert");
+
+    unsafe {
+        let s1 = interner.resolve(h1);
+        let s2 = interner.resolve(h2);
+        let s3 = interner.resolve(h3);
+        assert_eq!(s1, "alpha");
+        assert_eq!(s2, "alpha");
+        assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()));
+        assert!(std::ptr::eq(s1.as_ptr(), s3.as_ptr()));
+    }
+
+    // Different strings yield different pointers.
+    let hb = interner.intern("beta");
+    unsafe {
+        let sa = interner.resolve(h1);
+        let sb = interner.resolve(hb);
+        assert_ne!(sa.as_ptr(), sb.as_ptr());
+    }
+}
+
+#[test]
+fn interner_grows_segments_without_rehashing() {
+    let interner = LockFreeInterner::with_capacity(1 /* pages */, 8 /* tiny first seg */);
+
+    // Insert enough distinct keys to force multiple segment appends.
+    #[cfg(not(miri))]
+    let num_keys = 200usize;
+    #[cfg(miri)]
+    let num_keys = 20usize;
+    
+    for i in 0..num_keys {
+        let s = format!("key-{i:04}");
+        interner.intern(&s);
+    }
+
+    let caps = segment_caps(&interner.table);
+    assert!(caps.len() >= 2, "expected multiple segments, got {:?}", caps);
+
+    // Growth rule: new cap >= ceil(prev*1.5) rounded to next power-of-two.
+    for w in caps.windows(2) {
+        let prev = w[0];
+        let need = (prev * 3 + 1) / 2;
+        let expected = need.next_power_of_two();
+        assert!(
+            w[1] >= expected,
+            "segment growth cap {} -> {} should be >= {}",
+            prev, w[1], expected
+        );
+    }
+
+    // Verify all keys are still resolvable.
+    for i in 0..num_keys {
+        let s = format!("key-{i:04}");
+        let h = interner.get(&s);
+        assert!(h.is_some(), "missing {}", s);
+    }
+}
+
+#[test]
+fn interner_concurrent_intern_dedup() {
+    let interner = Arc::new(LockFreeInterner::with_capacity(1, 64));
+    // We’ll have many threads insert the same small set of strings.
+    #[cfg(not(miri))]
+    let (num_keys, repeats, n_threads) = (50, 200, 8);
+    #[cfg(miri)]
+    let (num_keys, repeats, n_threads) = (5, 10, 2);
+    
+    let keys: Vec<String> = (0..num_keys).map(|i| format!("K{i}")).collect();
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::new();
+    for _t in 0..n_threads {
+        let it = interner.clone();
+        let ks = keys.clone();
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..repeats {
+                for k in &ks {
+                    let _ = it.intern(k);
+                }
+            }
+        }));
+    }
+    for h in handles { h.join().unwrap(); }
+
+    // After concurrent inserts, ensure dedup worked: same pointer for identical keys.
+    for k in &keys {
+        let h1 = interner.intern(k);
+        let h2 = interner.get(k).unwrap();
+        unsafe {
+            let s1 = interner.resolve(h1);
+            let s2 = interner.resolve(h2);
+            assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()), "pointer mismatch for {k}");
+        }
+    }
+
+    // Also validate that we can still resolve a bunch of keys.
+    for k in &keys {
+        assert!(interner.get(k).is_some());
+    }
+}
+
+#[test]
+fn interner_concurrent_mix_get_and_insert() {
+    let interner = Arc::new(LockFreeInterner::with_capacity(1, 32));
+
+    #[cfg(not(miri))]
+    let (producers, consumers) = (4usize, 4usize);
+    #[cfg(miri)]
+    let (producers, consumers) = (2usize, 2usize);
+    let total = producers + consumers;
+    let barrier = Arc::new(Barrier::new(total));
+
+    let mut producer_ths = Vec::new();
+    let mut consumer_ths = Vec::new();
+
+    // Producers continuously insert keys
+    for p in 0..producers {
+        let it = interner.clone();
+        let b = barrier.clone();
+        producer_ths.push(thread::spawn(move || {
+            b.wait();
+            #[cfg(not(miri))]
+            let num_ops = 500usize;
+            #[cfg(miri)]
+            let num_ops = 50usize;
+            
+            for i in 0..num_ops {
+                let s = format!("P{p}-{}", i % 200);
+                it.intern(&s);
+            }
+        }));
+    }
+
+    // Consumers repeatedly get keys (some may not exist yet on first attempts)
+    for _c in 0..consumers {
+        let it = interner.clone();
+        let b = barrier.clone();
+        consumer_ths.push(thread::spawn(move || {
+            b.wait();
+            let mut hits = 0usize;
+            #[cfg(not(miri))]
+            let num_ops = 500usize;
+            #[cfg(miri)]
+            let num_ops = 50usize;
+            
+            for i in 0..num_ops {
+                let s = format!("P{}-{}", i % producers, i % 200);
+                if it.get(&s).is_some() { hits += 1; }
+            }
+            hits
+        }));
+    }
+
+    // Join producers
+    for h in producer_ths {
+        h.join().unwrap();
+    }
+
+    // Join consumers and count hits
+    let mut consumer_hits = 0usize;
+    for h in consumer_ths {
+        consumer_hits += h.join().unwrap();
+    }
+    // Should see a non-zero number of hits.
+    assert!(consumer_hits > 0);
+}
+
+#[test]
+fn jagged_table_segment_append_api_behavior() {
+    // Directly exercise JaggedTable growth rule with a tiny initial capacity.
+    let jt = JaggedTable::with_capacity_pow2(4);
+    let caps0 = segment_caps(&jt);
+    assert_eq!(caps0, vec![4]);
+
+    // Append a few segments explicitly and check rule.
+    jt.append_segment();
+    jt.append_segment();
+    let caps = segment_caps(&jt);
+    assert!(caps.len() >= 3);
+    for w in caps.windows(2) {
+        let prev = w[0];
+        let need = (prev * 3 + 1) / 2;
+        let expected = need.next_power_of_two();
+        assert!(w[1] >= expected);
+    }
+}
+
+#[test]
+fn arena_handles_are_stable() {
+    let interner = LockFreeInterner::with_capacity(1, 32);
+    let h1 = interner.intern("stable");
+    let h2 = interner.intern("stable");
+    // Handles themselves should compare equal by content resolution and also produce
+    // the same pointer upon resolve.
+    unsafe {
+        let s1 = interner.resolve(h1);
+        let s2 = interner.resolve(h2);
+        assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()));
+    }
+}
+
+#[test]
+fn long_strings_across_many_segments() {
+    let interner = LockFreeInterner::with_capacity(1, 8);
+    // Insert many long-ish strings to exercise both arena chunk growth and table growth.
+    #[cfg(not(miri))]
+    let (base_size, num_strings) = (10_000, 150);
+    #[cfg(miri)]
+    let (base_size, num_strings) = (100, 15);
+    
+    let base = "x".repeat(base_size);
+    for i in 0..num_strings {
+        let s = format!("{}-{i}", base);
+        interner.intern(&s);
+    }
+    // Expect multiple chunks and multiple segments.
+    assert!(count_chunks(&interner.arena) >= 2);
+    assert!(segment_caps(&interner.table).len() >= 2);
+}
