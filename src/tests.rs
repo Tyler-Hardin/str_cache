@@ -1,7 +1,7 @@
 use super::*;
+use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::process::Command;
 
 // Helper: count linked chunks in the arena.
 fn count_chunks(arena: &StringArena) -> usize {
@@ -11,7 +11,9 @@ fn count_chunks(arena: &StringArena) -> usize {
         n += 1;
         let c = unsafe { &*cur };
         let next = c.next.load(Ordering::Acquire);
-        if next.is_null() { break; }
+        if next.is_null() {
+            break;
+        }
         cur = next;
     }
     n
@@ -25,7 +27,9 @@ fn total_chunk_bytes(arena: &StringArena) -> usize {
         let c = unsafe { &*cur };
         sum += c.cap;
         let next = c.next.load(Ordering::Acquire);
-        if next.is_null() { break; }
+        if next.is_null() {
+            break;
+        }
         cur = next;
     }
     sum
@@ -93,7 +97,9 @@ fn arena_grows_by_pages_rule_and_min_pages_for_large_string() {
     let mut last = arena.head;
     loop {
         let n = unsafe { &*last }.next.load(Ordering::Acquire);
-        if n.is_null() { break; }
+        if n.is_null() {
+            break;
+        }
         last = n;
     }
     let last_ref = unsafe { &*last };
@@ -154,7 +160,11 @@ fn interner_grows_segments_without_rehashing() {
     }
 
     let caps = segment_caps(&interner.table);
-    assert!(caps.len() >= 2, "expected multiple segments, got {:?}", caps);
+    assert!(
+        caps.len() >= 2,
+        "expected multiple segments, got {:?}",
+        caps
+    );
 
     // Growth rule: new cap >= ceil(prev*1.5) rounded to next power-of-two.
     for w in caps.windows(2) {
@@ -164,7 +174,9 @@ fn interner_grows_segments_without_rehashing() {
         assert!(
             w[1] >= expected,
             "segment growth cap {} -> {} should be >= {}",
-            prev, w[1], expected
+            prev,
+            w[1],
+            expected
         );
     }
 
@@ -201,7 +213,9 @@ fn interner_concurrent_intern_dedup() {
             }
         }));
     }
-    for h in handles { h.join().unwrap(); }
+    for h in handles {
+        h.join().unwrap();
+    }
 
     // After concurrent inserts, ensure dedup worked: same pointer for identical keys.
     for k in &keys {
@@ -210,7 +224,10 @@ fn interner_concurrent_intern_dedup() {
         unsafe {
             let s1 = interner.resolve(h1);
             let s2 = interner.resolve(h2);
-            assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()), "pointer mismatch for {k}");
+            assert!(
+                std::ptr::eq(s1.as_ptr(), s2.as_ptr()),
+                "pointer mismatch for {k}"
+            );
         }
     }
 
@@ -266,7 +283,9 @@ fn interner_concurrent_mix_get_and_insert() {
 
             for i in 0..num_ops {
                 let s = format!("P{}-{}", i % producers, i % 200);
-                if it.get(&s).is_some() { hits += 1; }
+                if it.get(&s).is_some() {
+                    hits += 1;
+                }
             }
             hits
         }));
@@ -473,7 +492,10 @@ fn arena_memory_cleanup_on_drop() {
             }
 
             // Verify we got multiple chunks
-            assert!(count_chunks(&arena) >= 2, "Expected multiple chunks for growth test");
+            assert!(
+                count_chunks(&arena) >= 2,
+                "Expected multiple chunks for growth test"
+            );
 
             // Arena should be dropped here
         }
@@ -562,8 +584,8 @@ fn str_handle_ordering_comparison() {
 #[test]
 fn str_handle_hash_consistency() {
     use std::collections::HashMap;
-    use std::hash::{Hash, Hasher};
     use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
 
     let interner = LockFreeInterner::with_capacity(1, 64);
 

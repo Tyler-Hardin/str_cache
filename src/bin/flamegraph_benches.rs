@@ -1,7 +1,7 @@
-use std::hint::black_box;
 use rand::prelude::*;
-use std::sync::LazyLock;
 use std::collections::HashSet;
+use std::hint::black_box;
+use std::sync::LazyLock;
 use str_cache::LockFreeInterner;
 
 // Generate test data once and reuse across all benchmarks
@@ -40,10 +40,7 @@ static UNIQUE_STRINGS: LazyLock<Vec<String>> = LazyLock::new(|| {
 pub fn bench_string_clone() {
     println!("Running string_clone benchmark...");
     for _ in 0..100 {
-        let clones: Vec<String> = TEST_STRINGS
-            .iter()
-            .map(|s| black_box(s.clone()))
-            .collect();
+        let clones: Vec<String> = TEST_STRINGS.iter().map(|s| black_box(s.clone())).collect();
         black_box(clones);
     }
     println!("Completed string_clone benchmark");
@@ -118,10 +115,7 @@ pub fn bench_string_resolve() {
     println!("Running string_resolve benchmark...");
     // Pre-populate interner and collect handles
     let interner = LockFreeInterner::with_capacity(4, 256);
-    let handles: Vec<_> = TEST_STRINGS
-        .iter()
-        .map(|s| interner.intern(s))
-        .collect();
+    let handles: Vec<_> = TEST_STRINGS.iter().map(|s| interner.intern(s)).collect();
 
     for _ in 0..100 {
         for &handle in handles.iter() {
@@ -141,10 +135,7 @@ pub fn bench_memory_efficiency() {
 
         // Interner approach: Vec of handles
         let interner = LockFreeInterner::with_capacity(4, 256);
-        let interned: Vec<_> = TEST_STRINGS
-            .iter()
-            .map(|s| interner.intern(s))
-            .collect();
+        let interned: Vec<_> = TEST_STRINGS.iter().map(|s| interner.intern(s)).collect();
 
         black_box((standard, interner, interned));
     }
@@ -276,15 +267,27 @@ pub fn print_test_data_stats() {
 
     println!("=== Test Data Statistics ===");
     println!("Total strings: {}", total_strings);
-    println!("Unique strings: {} ({:.1}% deduplication)",
-             unique_strings,
-             (total_strings - unique_strings) as f64 / total_strings as f64 * 100.0);
+    println!(
+        "Unique strings: {} ({:.1}% deduplication)",
+        unique_strings,
+        (total_strings - unique_strings) as f64 / total_strings as f64 * 100.0
+    );
     println!("Total bytes: {}", total_bytes);
     println!("Unique bytes: {}", unique_bytes);
     println!("Average string length: {:.2}", avg_len);
-    println!("Duplicate ratio: {:.1}x", total_strings as f64 / unique_strings as f64);
+    println!(
+        "Duplicate ratio: {:.1}x",
+        total_strings as f64 / unique_strings as f64
+    );
     println!("Page size being used: {} bytes", page_sz);
-    println!("Config: {}", if page_sz == 64 { "MIRI (small)" } else { "FULL SIZE (normal)" });
+    println!(
+        "Config: {}",
+        if page_sz == 64 {
+            "MIRI (small)"
+        } else {
+            "FULL SIZE (normal)"
+        }
+    );
     println!("==============================\n");
 }
 
