@@ -2,6 +2,19 @@
 name = "str_cache"
 version = "0.1.0"
 edition = "2024"
+authors = ["Tyler Hardin <th020394@gmail.com>"]
+description = "A fast, lock-free, thread-safe string interning library"
+readme = "README.md"
+homepage = "https://github.com/Tyler-Hardin/str_cache"
+repository = "https://github.com/Tyler-Hardin/str_cache.git"
+license = "MIT"
+keywords = ["string", "interning", "lock-free", "thread-safe", "zero-copy"]
+categories = ["data-structures", "memory-management", "concurrency"]
+exclude = [
+    "benches/",
+    "src/bin/",
+    "flamegraph.svg"
+]
 
 [dependencies]
 libc = "0.2.175"
