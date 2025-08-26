@@ -355,8 +355,8 @@ impl Seg {
     /// Try to find or claim a slot for `hash`. If found equal returns Some(handle).
     /// If an empty slot is claimed, returns Ok(index) for caller to publish packed data.
     /// If the segment is full along the probe, returns Err to move to next segment.
-    fn probe_claim_or_get<'a>(
-        &'a self,
+    fn probe_claim_or_get(
+        &self,
         h: u64,
         key_bytes: &[u8],
     ) -> Result<Result<usize, StrHandle>, ()> {
@@ -561,6 +561,12 @@ pub struct StrCache {
     arena: Arc<StringArena>,
     table: JaggedTable,
 }
+impl Default for StrCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StrCache {
     /// Create string cache with default initial capacities based on global constants.
     pub fn new() -> Self {
@@ -657,7 +663,7 @@ impl StrCache {
 
 /// Global string cache instance for convenient access.
 /// Initialized lazily on first use with default configuration.
-static GLOBAL_CACHE: LazyLock<StrCache> = LazyLock::new(|| StrCache::new());
+static GLOBAL_CACHE: LazyLock<StrCache> = LazyLock::new(StrCache::new);
 
 /// Intern a string into the global string cache.
 ///

@@ -49,16 +49,16 @@ fn arena_basic_append_and_resolve_zero_copy() {
     let h2 = arena.append("world".as_bytes());
 
     // Now we can use the handle directly via Deref
-    let s1: &str = &*h1;
-    let s2: &str = &*h2;
+    let s1: &str = &h1;
+    let s2: &str = &h2;
     assert_eq!(s1, "hello");
     assert_eq!(s2, "world");
 
     // Append duplicate and ensure pointer equality (same bytes region not guaranteed,
     // but interner would ensure dedup; here the arena only appends).
     let h3 = arena.append("hello".as_bytes());
-    let s1: &str = &*h1;
-    let s3: &str = &*h3;
+    let s1: &str = &h1;
+    let s3: &str = &h3;
     assert_eq!(s1, s3);
     // They are distinct copies in the arena (no dedupe at arena layer); ptrs differ.
     assert!(!std::ptr::eq(s1.as_ptr(), s3.as_ptr()));
@@ -107,8 +107,8 @@ fn arena_grows_by_pages_rule_and_min_pages_for_large_string() {
     // And it should be >= 4 pages (since huge ~ 3.5 pages)
     assert!(last_ref.cap / ps >= 4);
 
-    let s: &str = &*h;
-    assert_eq!(s.as_bytes().len(), huge.len());
+    let s: &str = &h;
+    assert_eq!(s.len(), huge.len());
     // Sanity check contents.
     assert!(s.as_bytes().iter().all(|&b| b == b'X'));
 
@@ -165,7 +165,7 @@ fn interner_grows_segments_without_rehashing() {
     // Growth rule: new cap >= ceil(prev*1.5) rounded to next power-of-two.
     for w in caps.windows(2) {
         let prev = w[0];
-        let need = (prev * 3 + 1) / 2;
+        let need = (prev * 3).div_ceil(2);
         let expected = need.next_power_of_two();
         assert!(
             w[1] >= expected,
@@ -313,7 +313,7 @@ fn jagged_table_segment_append_api_behavior() {
     assert!(caps.len() >= 3);
     for w in caps.windows(2) {
         let prev = w[0];
-        let need = (prev * 3 + 1) / 2;
+        let need = (prev * 3).div_ceil(2);
         let expected = need.next_power_of_two();
         assert!(w[1] >= expected);
     }
@@ -356,7 +356,7 @@ fn get_memory_usage() -> Option<u64> {
         .arg("-o")
         .arg("rss=")
         .arg("-p")
-        .arg(&std::process::id().to_string())
+        .arg(std::process::id().to_string())
         .output()
         .ok()?;
 
@@ -562,7 +562,7 @@ fn str_handle_ordering_comparison() {
     assert_eq!(h_cherry.cmp(&h_banana), std::cmp::Ordering::Greater);
 
     // Test with vector sorting
-    let mut handles = vec![h_cherry, h_apple, h_banana];
+    let mut handles = [h_cherry, h_apple, h_banana];
     handles.sort();
 
     // Should be sorted lexicographically
@@ -615,8 +615,8 @@ fn str_handle_comparison_with_deref() {
     let h2 = interner.intern("world");
 
     // Test that handle comparison matches string comparison
-    let s1: &str = &*h1;
-    let s2: &str = &*h2;
+    let s1: &str = &h1;
+    let s2: &str = &h2;
 
     assert_eq!(h1.cmp(&h2), s1.cmp(s2));
     assert_eq!(h1 == h2, s1 == s2);

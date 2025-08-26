@@ -50,7 +50,7 @@ fn bench_interner_insert(c: &mut Criterion) {
     c.bench_function("interner_insert_10k", |b| {
         b.iter_batched(
             // Setup: create fresh interner (not timed)
-            || StrCache::new(),
+            StrCache::new,
             // Benchmark: only insertion operations (timed)
             |interner| {
                 for s in TEST_STRINGS.iter() {
@@ -103,7 +103,7 @@ fn bench_interner_deduplication(c: &mut Criterion) {
     c.bench_function("interner_deduplication_efficiency", |b| {
         b.iter_batched(
             // Setup: create fresh interner (not timed)
-            || StrCache::new(),
+            StrCache::new,
             // Benchmark: only deduplication operations (timed)
             |interner| {
                 // Insert duplicates multiple times
@@ -140,7 +140,7 @@ fn bench_unique_vs_duplicate_insert(c: &mut Criterion) {
     // Benchmark inserting unique strings
     group.bench_function("unique_strings", |b| {
         b.iter_batched(
-            || StrCache::new(),
+            StrCache::new,
             |interner| {
                 for s in UNIQUE_STRINGS.iter() {
                     black_box(interner.intern(black_box(s)));
@@ -154,7 +154,7 @@ fn bench_unique_vs_duplicate_insert(c: &mut Criterion) {
     // Benchmark inserting many duplicates
     group.bench_function("duplicate_strings", |b| {
         b.iter_batched(
-            || StrCache::new(),
+            StrCache::new,
             |interner| {
                 for s in TEST_STRINGS.iter() {
                     black_box(interner.intern(black_box(s)));
