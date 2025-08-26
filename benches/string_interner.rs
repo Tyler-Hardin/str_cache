@@ -1,6 +1,7 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use rand::prelude::*;
 use std::collections::HashSet;
+use std::hint::black_box;
 use std::sync::LazyLock;
 use str_cache::StrCache;
 
@@ -13,9 +14,9 @@ static TEST_STRINGS: LazyLock<Vec<String>> = LazyLock::new(|| {
     let chars: Vec<char> = (32u8..=126u8).map(|b| b as char).collect();
 
     for _ in 0..10_000 {
-        let len = rng.gen_range(3..=6);
+        let len = rng.random_range(3..=6);
         let string: String = (0..len)
-            .map(|_| chars[rng.gen_range(0..chars.len())])
+            .map(|_| chars[rng.random_range(0..chars.len())])
             .collect();
         strings.push(string);
     }
