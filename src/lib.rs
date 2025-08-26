@@ -29,7 +29,7 @@ pub const TABLE_INIT_PAGES: usize = 64;    // Initial table size in pages (conve
 
 // ========================= Arena (unchanged idea) =========================
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq)]
 pub struct StrHandle(*const u8);
 
 impl StrHandle {
@@ -63,6 +63,64 @@ impl std::ops::Deref for StrHandle {
     #[inline]
     fn deref(&self) -> &str {
         unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
+    }
+}
+
+// Efficient equality comparison: pointer equality first, then content equality
+impl PartialEq for StrHandle {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        // Fast path: if pointers are equal, strings are definitely equal
+        if self.0 == other.0 {
+            return true;
+        }
+
+        // Slow path: compare actual string contents
+        // This handles the case where different pointers might contain the same string
+        // (though in a well-functioning interner, this shouldn't happen)
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+
+
+// For ordering, we must compare the actual string contents lexicographically
+// since pointer ordering has no semantic meaning for strings
+impl PartialOrd for StrHandle {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StrHandle {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Fast path: if pointers are equal, ordering is Equal
+        if self.0 == other.0 {
+            return std::cmp::Ordering::Equal;
+        }
+
+        // Must compare actual string contents for lexicographical ordering
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+// Also implement Hash for completeness (useful for HashMap keys, etc.)
+impl std::hash::Hash for StrHandle {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Hash the actual string content, not the pointer
+        // This ensures that equal strings have equal hashes even if pointers differ
+        self.as_bytes().hash(state);
+    }
+}
+
+// Debug implementation that shows the actual string content
+impl std::fmt::Debug for StrHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Show the actual string content for debugging, not the pointer
+        std::fmt::Debug::fmt(&**self, f)
     }
 }
 

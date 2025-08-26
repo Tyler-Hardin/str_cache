@@ -498,3 +498,116 @@ fn arena_memory_cleanup_on_drop() {
         );
     }
 }
+
+#[test]
+fn str_handle_equality_comparison_efficiency() {
+    let interner = LockFreeInterner::with_capacity(1, 64);
+
+    // Test pointer equality fast path
+    let h1 = interner.intern("hello");
+    let h2 = interner.intern("hello"); // Should be same pointer due to deduplication
+
+    assert_eq!(h1, h2);
+    // Verify they are actually the same pointer (fast path)
+    assert_eq!(h1.as_ptr(), h2.as_ptr());
+
+    // Test content equality slow path with different arena contents
+    // (This is harder to trigger in a real interner since dedup should work,
+    // but we can simulate by creating handles from different sources)
+    let arena1 = StringArena::with_first_pages(1);
+    let arena2 = StringArena::with_first_pages(1);
+
+    let h3 = arena1.append("world".as_bytes());
+    let h4 = arena2.append("world".as_bytes());
+
+    // Different pointers but same content
+    assert_ne!(h3.as_ptr(), h4.as_ptr());
+    assert_eq!(h3, h4); // Should still compare equal via content comparison
+
+    // Different content should not be equal
+    let h5 = arena1.append("different".as_bytes());
+    assert_ne!(h3, h5);
+}
+
+#[test]
+fn str_handle_ordering_comparison() {
+    let interner = LockFreeInterner::with_capacity(1, 64);
+
+    let h_apple = interner.intern("apple");
+    let h_banana = interner.intern("banana");
+    let h_cherry = interner.intern("cherry");
+    let h_apple2 = interner.intern("apple");
+
+    // Test self equality (pointer equality fast path)
+    assert_eq!(h_apple.cmp(&h_apple2), std::cmp::Ordering::Equal);
+
+    // Test lexicographical ordering
+    assert_eq!(h_apple.cmp(&h_banana), std::cmp::Ordering::Less);
+    assert_eq!(h_banana.cmp(&h_apple), std::cmp::Ordering::Greater);
+    assert_eq!(h_banana.cmp(&h_cherry), std::cmp::Ordering::Less);
+    assert_eq!(h_cherry.cmp(&h_banana), std::cmp::Ordering::Greater);
+
+    // Test with vector sorting
+    let mut handles = vec![h_cherry, h_apple, h_banana];
+    handles.sort();
+
+    // Should be sorted lexicographically
+    unsafe {
+        assert_eq!(interner.resolve(handles[0]), "apple");
+        assert_eq!(interner.resolve(handles[1]), "banana");
+        assert_eq!(interner.resolve(handles[2]), "cherry");
+    }
+}
+
+#[test]
+fn str_handle_hash_consistency() {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+
+    let interner = LockFreeInterner::with_capacity(1, 64);
+
+    let h1 = interner.intern("test");
+    let h2 = interner.intern("test");
+
+    // Same handles should hash to same value
+    let mut hasher1 = DefaultHasher::new();
+    let mut hasher2 = DefaultHasher::new();
+    h1.hash(&mut hasher1);
+    h2.hash(&mut hasher2);
+    assert_eq!(hasher1.finish(), hasher2.finish());
+
+    // Should work as HashMap keys
+    let mut map = HashMap::new();
+    map.insert(h1, "value1");
+    map.insert(h2, "value2"); // Should update, not insert new
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(&h1), Some(&"value2"));
+    assert_eq!(map.get(&h2), Some(&"value2"));
+
+    // Different strings should have different hashes (usually)
+    let h3 = interner.intern("different");
+    let mut hasher3 = DefaultHasher::new();
+    h3.hash(&mut hasher3);
+    let hash3 = hasher3.finish();
+
+    // While hash collisions are possible, for different strings it's very unlikely
+    assert_ne!(hasher1.finish(), hash3);
+}
+
+#[test]
+fn str_handle_comparison_with_deref() {
+    let interner = LockFreeInterner::with_capacity(1, 64);
+
+    let h1 = interner.intern("hello");
+    let h2 = interner.intern("world");
+
+    // Test that handle comparison matches string comparison
+    let s1: &str = &*h1;
+    let s2: &str = &*h2;
+
+    assert_eq!(h1.cmp(&h2), s1.cmp(s2));
+    assert_eq!(h1 == h2, s1 == s2);
+    assert_eq!(h1 < h2, s1 < s2);
+    assert_eq!(h1 > h2, s1 > s2);
+}
