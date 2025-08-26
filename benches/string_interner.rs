@@ -2,7 +2,7 @@ use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use rand::prelude::*;
 use std::collections::HashSet;
 use std::sync::LazyLock;
-use str_cache::LockFreeInterner;
+use str_cache::StrCache;
 
 // Generate test data once and reuse across all benchmarks
 static TEST_STRINGS: LazyLock<Vec<String>> = LazyLock::new(|| {
@@ -50,7 +50,7 @@ fn bench_interner_insert(c: &mut Criterion) {
     c.bench_function("interner_insert_10k", |b| {
         b.iter_batched(
             // Setup: create fresh interner (not timed)
-            || LockFreeInterner::new(),
+            || StrCache::new(),
             // Benchmark: only insertion operations (timed)
             |interner| {
                 for s in TEST_STRINGS.iter() {
@@ -65,7 +65,7 @@ fn bench_interner_insert(c: &mut Criterion) {
 
 fn bench_interner_lookup(c: &mut Criterion) {
     // Pre-populate interner
-    let interner = LockFreeInterner::new();
+    let interner = StrCache::new();
     for s in TEST_STRINGS.iter() {
         interner.intern(s);
     }
@@ -82,7 +82,7 @@ fn bench_interner_lookup(c: &mut Criterion) {
 fn bench_interner_insert_and_lookup(c: &mut Criterion) {
     c.bench_function("interner_insert_and_lookup_10k", |b| {
         b.iter(|| {
-            let interner = LockFreeInterner::new();
+            let interner = StrCache::new();
 
             // Insert phase
             for s in TEST_STRINGS.iter() {
@@ -103,7 +103,7 @@ fn bench_interner_deduplication(c: &mut Criterion) {
     c.bench_function("interner_deduplication_efficiency", |b| {
         b.iter_batched(
             // Setup: create fresh interner (not timed)
-            || LockFreeInterner::new(),
+            || StrCache::new(),
             // Benchmark: only deduplication operations (timed)
             |interner| {
                 // Insert duplicates multiple times
@@ -119,22 +119,6 @@ fn bench_interner_deduplication(c: &mut Criterion) {
     });
 }
 
-fn bench_string_resolve(c: &mut Criterion) {
-    // Pre-populate interner and collect handles
-    let interner = LockFreeInterner::new();
-    let handles: Vec<_> = TEST_STRINGS.iter().map(|s| interner.intern(s)).collect();
-
-    c.bench_function("interner_resolve_10k", |b| {
-        b.iter(|| {
-            for &handle in handles.iter() {
-                unsafe {
-                    black_box(interner.resolve(black_box(handle)));
-                }
-            }
-        })
-    });
-}
-
 fn bench_memory_efficiency(c: &mut Criterion) {
     c.bench_function("memory_efficiency_comparison", |b| {
         b.iter(|| {
@@ -142,7 +126,7 @@ fn bench_memory_efficiency(c: &mut Criterion) {
             let standard: Vec<String> = TEST_STRINGS.clone();
 
             // Interner approach: Vec of handles
-            let interner = LockFreeInterner::new();
+            let interner = StrCache::new();
             let interned: Vec<_> = TEST_STRINGS.iter().map(|s| interner.intern(s)).collect();
 
             black_box((standard, interner, interned))
@@ -156,7 +140,7 @@ fn bench_unique_vs_duplicate_insert(c: &mut Criterion) {
     // Benchmark inserting unique strings
     group.bench_function("unique_strings", |b| {
         b.iter_batched(
-            || LockFreeInterner::new(),
+            || StrCache::new(),
             |interner| {
                 for s in UNIQUE_STRINGS.iter() {
                     black_box(interner.intern(black_box(s)));
@@ -170,7 +154,7 @@ fn bench_unique_vs_duplicate_insert(c: &mut Criterion) {
     // Benchmark inserting many duplicates
     group.bench_function("duplicate_strings", |b| {
         b.iter_batched(
-            || LockFreeInterner::new(),
+            || StrCache::new(),
             |interner| {
                 for s in TEST_STRINGS.iter() {
                     black_box(interner.intern(black_box(s)));
@@ -195,7 +179,7 @@ fn bench_different_capacities(c: &mut Criterion) {
             &(pages, table_cap),
             |b, &(p, t)| {
                 b.iter_batched(
-                    || LockFreeInterner::with_capacity(p, t),
+                    || StrCache::with_capacity(p, t),
                     |interner| {
                         for s in TEST_STRINGS.iter() {
                             black_box(interner.intern(black_box(s)));
@@ -212,7 +196,7 @@ fn bench_different_capacities(c: &mut Criterion) {
 }
 
 fn bench_lookup_miss_vs_hit(c: &mut Criterion) {
-    let interner = LockFreeInterner::new();
+    let interner = StrCache::new();
     // Insert only half the strings
     for (i, s) in TEST_STRINGS.iter().enumerate() {
         if i % 2 == 0 {
@@ -256,7 +240,7 @@ fn print_test_data_stats() {
     let avg_len = total_bytes as f64 / total_strings as f64;
 
     // Test the actual page size being used
-    let test_interner = LockFreeInterner::new();
+    let test_interner = StrCache::new();
     let page_sz = test_interner.page_size();
 
     println!("=== Test Data Statistics ===");
@@ -298,7 +282,6 @@ criterion_group!(
     bench_interner_lookup,
     bench_interner_insert_and_lookup,
     bench_interner_deduplication,
-    bench_string_resolve,
     bench_memory_efficiency,
     bench_unique_vs_duplicate_insert,
     bench_different_capacities,

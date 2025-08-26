@@ -118,35 +118,31 @@ fn arena_grows_by_pages_rule_and_min_pages_for_large_string() {
 
 #[test]
 fn interner_basic_dedup_and_get() {
-    let interner = LockFreeInterner::with_capacity(1 /* pages */, 64 /* first seg cap */);
+    let interner = StrCache::with_capacity(1 /* pages */, 64 /* first seg cap */);
     assert!(interner.get("alpha").is_none());
 
     let h1 = interner.intern("alpha");
     let h2 = interner.intern("alpha");
     let h3 = interner.get("alpha").expect("should exist after insert");
 
-    unsafe {
-        let s1 = interner.resolve(h1);
-        let s2 = interner.resolve(h2);
-        let s3 = interner.resolve(h3);
-        assert_eq!(s1, "alpha");
-        assert_eq!(s2, "alpha");
-        assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()));
-        assert!(std::ptr::eq(s1.as_ptr(), s3.as_ptr()));
-    }
+    let s1 = &*h1;
+    let s2 = &*h2;
+    let s3 = &*h3;
+    assert_eq!(s1, "alpha");
+    assert_eq!(s2, "alpha");
+    assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()));
+    assert!(std::ptr::eq(s1.as_ptr(), s3.as_ptr()));
 
     // Different strings yield different pointers.
     let hb = interner.intern("beta");
-    unsafe {
-        let sa = interner.resolve(h1);
-        let sb = interner.resolve(hb);
-        assert_ne!(sa.as_ptr(), sb.as_ptr());
-    }
+    let sa = &*h1;
+    let sb = &*hb;
+    assert_ne!(sa.as_ptr(), sb.as_ptr());
 }
 
 #[test]
 fn interner_grows_segments_without_rehashing() {
-    let interner = LockFreeInterner::with_capacity(1 /* pages */, 8 /* tiny first seg */);
+    let interner = StrCache::with_capacity(1 /* pages */, 8 /* tiny first seg */);
 
     // Insert enough distinct keys to force multiple segment appends.
     #[cfg(not(miri))]
@@ -190,7 +186,7 @@ fn interner_grows_segments_without_rehashing() {
 
 #[test]
 fn interner_concurrent_intern_dedup() {
-    let interner = Arc::new(LockFreeInterner::with_capacity(1, 64));
+    let interner = Arc::new(StrCache::with_capacity(1, 64));
     // We’ll have many threads insert the same small set of strings.
     #[cfg(not(miri))]
     let (num_keys, repeats, n_threads) = (50, 200, 8);
@@ -221,14 +217,12 @@ fn interner_concurrent_intern_dedup() {
     for k in &keys {
         let h1 = interner.intern(k);
         let h2 = interner.get(k).unwrap();
-        unsafe {
-            let s1 = interner.resolve(h1);
-            let s2 = interner.resolve(h2);
-            assert!(
-                std::ptr::eq(s1.as_ptr(), s2.as_ptr()),
-                "pointer mismatch for {k}"
-            );
-        }
+        let s1 = &*h1;
+        let s2 = &*h2;
+        assert!(
+            std::ptr::eq(s1.as_ptr(), s2.as_ptr()),
+            "pointer mismatch for {k}"
+        );
     }
 
     // Also validate that we can still resolve a bunch of keys.
@@ -239,7 +233,7 @@ fn interner_concurrent_intern_dedup() {
 
 #[test]
 fn interner_concurrent_mix_get_and_insert() {
-    let interner = Arc::new(LockFreeInterner::with_capacity(1, 32));
+    let interner = Arc::new(StrCache::with_capacity(1, 32));
 
     #[cfg(not(miri))]
     let (producers, consumers) = (4usize, 4usize);
@@ -327,21 +321,19 @@ fn jagged_table_segment_append_api_behavior() {
 
 #[test]
 fn arena_handles_are_stable() {
-    let interner = LockFreeInterner::with_capacity(1, 32);
+    let interner = StrCache::with_capacity(1, 32);
     let h1 = interner.intern("stable");
     let h2 = interner.intern("stable");
     // Handles themselves should compare equal by content resolution and also produce
     // the same pointer upon resolve.
-    unsafe {
-        let s1 = interner.resolve(h1);
-        let s2 = interner.resolve(h2);
-        assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()));
-    }
+    let s1 = &*h1;
+    let s2 = &*h2;
+    assert!(std::ptr::eq(s1.as_ptr(), s2.as_ptr()));
 }
 
 #[test]
 fn long_strings_across_many_segments() {
-    let interner = LockFreeInterner::with_capacity(1, 8);
+    let interner = StrCache::with_capacity(1, 8);
     // Insert many long-ish strings to exercise both arena chunk growth and table growth.
     #[cfg(not(miri))]
     let (base_size, num_strings) = (10_000, 150);
@@ -389,7 +381,7 @@ fn interner_memory_cleanup_on_drop() {
 
         {
             // Create interner in a scope so it definitely goes out of scope
-            let interner = LockFreeInterner::with_capacity(8, 1024);
+            let interner = StrCache::with_capacity(8, 1024);
 
             // Add a significant amount of data that would show leaks
             #[cfg(not(miri))]
@@ -523,7 +515,7 @@ fn arena_memory_cleanup_on_drop() {
 
 #[test]
 fn str_handle_equality_comparison_efficiency() {
-    let interner = LockFreeInterner::with_capacity(1, 64);
+    let interner = StrCache::with_capacity(1, 64);
 
     // Test pointer equality fast path
     let h1 = interner.intern("hello");
@@ -553,7 +545,7 @@ fn str_handle_equality_comparison_efficiency() {
 
 #[test]
 fn str_handle_ordering_comparison() {
-    let interner = LockFreeInterner::with_capacity(1, 64);
+    let interner = StrCache::with_capacity(1, 64);
 
     let h_apple = interner.intern("apple");
     let h_banana = interner.intern("banana");
@@ -574,11 +566,9 @@ fn str_handle_ordering_comparison() {
     handles.sort();
 
     // Should be sorted lexicographically
-    unsafe {
-        assert_eq!(interner.resolve(handles[0]), "apple");
-        assert_eq!(interner.resolve(handles[1]), "banana");
-        assert_eq!(interner.resolve(handles[2]), "cherry");
-    }
+    assert_eq!(&*handles[0], "apple");
+    assert_eq!(&*handles[1], "banana");
+    assert_eq!(&*handles[2], "cherry");
 }
 
 #[test]
@@ -587,7 +577,7 @@ fn str_handle_hash_consistency() {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    let interner = LockFreeInterner::with_capacity(1, 64);
+    let interner = StrCache::with_capacity(1, 64);
 
     let h1 = interner.intern("test");
     let h2 = interner.intern("test");
@@ -619,7 +609,7 @@ fn str_handle_hash_consistency() {
 
 #[test]
 fn str_handle_comparison_with_deref() {
-    let interner = LockFreeInterner::with_capacity(1, 64);
+    let interner = StrCache::with_capacity(1, 64);
 
     let h1 = interner.intern("hello");
     let h2 = interner.intern("world");
@@ -632,4 +622,86 @@ fn str_handle_comparison_with_deref() {
     assert_eq!(h1 == h2, s1 == s2);
     assert_eq!(h1 < h2, s1 < s2);
     assert_eq!(h1 > h2, s1 > s2);
+}
+
+#[test]
+fn global_api_basic_usage() {
+    use crate::{get, intern};
+
+    // Test basic interning
+    let h1 = intern("hello");
+    let h2 = intern("hello"); // Should be same handle
+    assert_eq!(h1, h2);
+    assert_eq!(h1.as_ptr(), h2.as_ptr()); // Should be pointer-equal
+
+    // Test deref to get string
+    assert_eq!(&*h1, "hello");
+    assert_eq!(&*h2, "hello");
+
+    // Test get with existing string
+    assert_eq!(get("hello"), Some(h1));
+
+    // Test get with non-existing string
+    assert_eq!(get("not-found"), None);
+
+    // Test different strings
+    let h3 = intern("world");
+    assert_ne!(h1, h3);
+    assert_ne!(h1.as_ptr(), h3.as_ptr());
+
+    assert_eq!(&*h3, "world");
+}
+
+#[test]
+fn global_api_concurrent_usage() {
+    use crate::{get, intern};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    // Test concurrent usage of global API
+    #[cfg(not(miri))]
+    let n_threads = 8;
+    #[cfg(miri)]
+    let n_threads = 2;
+
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::new();
+
+    for t in 0..n_threads {
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+
+            let test_strings = [
+                format!("thread-{}", t),
+                "shared-string".to_string(),
+                format!("data-{}", t % 3),
+            ];
+
+            let mut thread_handles = Vec::new();
+            for s in &test_strings {
+                thread_handles.push(intern(s));
+            }
+
+            // Verify we can access all handles via deref
+            for (i, &h) in thread_handles.iter().enumerate() {
+                assert_eq!(&*h, test_strings[i]);
+            }
+
+            thread_handles
+        }));
+    }
+
+    // Collect all handles from all threads
+    let mut all_handles = Vec::new();
+    for h in handles {
+        all_handles.extend(h.join().unwrap());
+    }
+
+    // Verify all handles are still valid
+    for h in all_handles {
+        let s = &*h;
+        // Should be able to get the same handle again
+        assert_eq!(get(s), Some(h));
+    }
 }

@@ -6,8 +6,8 @@ use std::ptr::NonNull;
 
 use portable_atomic::AtomicU128;
 use std::str;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 #[cfg(all(unix, not(miri)))]
 fn page_size() -> usize {
@@ -35,6 +35,11 @@ pub const TABLE_INIT_PAGES: usize = 64; // Initial table size in pages (converte
 
 #[derive(Clone, Copy, Eq)]
 pub struct StrHandle(*const u8);
+
+// StrHandle is safe to send between threads since it points to immutable data
+// in a global arena that is never freed
+unsafe impl Send for StrHandle {}
+unsafe impl Sync for StrHandle {}
 
 impl StrHandle {
     #[inline]
@@ -552,12 +557,12 @@ fn default_hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
-pub struct LockFreeInterner {
+pub struct StrCache {
     arena: Arc<StringArena>,
     table: JaggedTable,
 }
-impl LockFreeInterner {
-    /// Create interner with default initial capacities based on global constants.
+impl StrCache {
+    /// Create string cache with default initial capacities based on global constants.
     pub fn new() -> Self {
         Self::with_capacity(
             ARENA_INIT_PAGES,
@@ -565,7 +570,7 @@ impl LockFreeInterner {
         )
     }
 
-    /// Create interner with specific initial capacities.
+    /// Create string cache with specific initial capacities.
     pub fn with_capacity(first_pages: usize, first_table_cap: usize) -> Self {
         Self {
             arena: StringArena::with_first_pages(first_pages),
@@ -642,19 +647,48 @@ impl LockFreeInterner {
         found
     }
 
-    /// Zero-copy resolve.
-    ///
-    /// # Safety
-    /// The caller must ensure that the StrHandle is valid and points to memory
-    /// that is still allocated and contains valid UTF-8 data.
-    #[inline]
-    pub unsafe fn resolve(&self, h: StrHandle) -> &str {
-        // Safety: The caller guarantees the handle is valid and points to live data
-        unsafe { std::str::from_utf8_unchecked(h.as_bytes()) }
-    }
-
     /// Get the page size used by the internal arena (for debugging/benchmarking).
     pub fn page_size(&self) -> usize {
         self.arena.page_sz
     }
+}
+
+// ========================= Global Instance and Free Functions =========================
+
+/// Global string cache instance for convenient access.
+/// Initialized lazily on first use with default configuration.
+static GLOBAL_CACHE: LazyLock<StrCache> = LazyLock::new(|| StrCache::new());
+
+/// Intern a string into the global string cache.
+///
+/// Returns a `StrHandle` that can be used to efficiently access the interned string.
+/// If the string was already interned, returns the existing handle.
+///
+/// # Example
+/// ```
+/// use str_cache::intern;
+///
+/// let handle = intern("hello world");
+/// let s: &str = &*handle;  // Use Deref to get the string
+/// assert_eq!(s, "hello world");
+/// ```
+pub fn intern(s: &str) -> StrHandle {
+    GLOBAL_CACHE.intern(s)
+}
+
+/// Look up a string in the global string cache without interning it.
+///
+/// Returns `Some(handle)` if the string exists in the cache, `None` otherwise.
+///
+/// # Example
+/// ```
+/// use str_cache::{intern, get};
+///
+/// assert_eq!(get("not interned"), None);
+///
+/// let handle = intern("hello");
+/// assert_eq!(get("hello"), Some(handle));
+/// ```
+pub fn get(s: &str) -> Option<StrHandle> {
+    GLOBAL_CACHE.get(s)
 }

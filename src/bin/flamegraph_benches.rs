@@ -2,7 +2,7 @@ use rand::prelude::*;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::sync::LazyLock;
-use str_cache::LockFreeInterner;
+use str_cache::StrCache;
 
 // Generate test data once and reuse across all benchmarks
 static TEST_STRINGS: LazyLock<Vec<String>> = LazyLock::new(|| {
@@ -49,7 +49,7 @@ pub fn bench_string_clone() {
 pub fn bench_interner_insert() {
     println!("Running interner_insert benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(4, 256);
+        let interner = StrCache::with_capacity(4, 256);
         for s in TEST_STRINGS.iter() {
             black_box(interner.intern(black_box(s)));
         }
@@ -61,7 +61,7 @@ pub fn bench_interner_insert() {
 pub fn bench_interner_lookup() {
     println!("Running interner_lookup benchmark...");
     // Pre-populate interner
-    let interner = LockFreeInterner::with_capacity(4, 256);
+    let interner = StrCache::with_capacity(4, 256);
     for s in TEST_STRINGS.iter() {
         interner.intern(s);
     }
@@ -77,7 +77,7 @@ pub fn bench_interner_lookup() {
 pub fn bench_interner_insert_and_lookup() {
     println!("Running interner_insert_and_lookup benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(4, 256);
+        let interner = StrCache::with_capacity(4, 256);
 
         // Insert phase
         for s in TEST_STRINGS.iter() {
@@ -97,7 +97,7 @@ pub fn bench_interner_insert_and_lookup() {
 pub fn bench_interner_deduplication() {
     println!("Running interner_deduplication benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(4, 256);
+        let interner = StrCache::with_capacity(4, 256);
 
         // Insert duplicates multiple times
         for _ in 0..5 {
@@ -111,22 +111,6 @@ pub fn bench_interner_deduplication() {
     println!("Completed interner_deduplication benchmark");
 }
 
-pub fn bench_string_resolve() {
-    println!("Running string_resolve benchmark...");
-    // Pre-populate interner and collect handles
-    let interner = LockFreeInterner::with_capacity(4, 256);
-    let handles: Vec<_> = TEST_STRINGS.iter().map(|s| interner.intern(s)).collect();
-
-    for _ in 0..100 {
-        for &handle in handles.iter() {
-            unsafe {
-                black_box(interner.resolve(black_box(handle)));
-            }
-        }
-    }
-    println!("Completed string_resolve benchmark");
-}
-
 pub fn bench_memory_efficiency() {
     println!("Running memory_efficiency benchmark...");
     for _ in 0..100 {
@@ -134,7 +118,7 @@ pub fn bench_memory_efficiency() {
         let standard: Vec<String> = TEST_STRINGS.clone();
 
         // Interner approach: Vec of handles
-        let interner = LockFreeInterner::with_capacity(4, 256);
+        let interner = StrCache::with_capacity(4, 256);
         let interned: Vec<_> = TEST_STRINGS.iter().map(|s| interner.intern(s)).collect();
 
         black_box((standard, interner, interned));
@@ -145,7 +129,7 @@ pub fn bench_memory_efficiency() {
 pub fn bench_unique_vs_duplicate_insert_unique() {
     println!("Running unique_vs_duplicate_insert (unique) benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(4, 256);
+        let interner = StrCache::with_capacity(4, 256);
         for s in UNIQUE_STRINGS.iter() {
             black_box(interner.intern(black_box(s)));
         }
@@ -157,7 +141,7 @@ pub fn bench_unique_vs_duplicate_insert_unique() {
 pub fn bench_unique_vs_duplicate_insert_duplicate() {
     println!("Running unique_vs_duplicate_insert (duplicate) benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(4, 256);
+        let interner = StrCache::with_capacity(4, 256);
         for s in TEST_STRINGS.iter() {
             black_box(interner.intern(black_box(s)));
         }
@@ -169,7 +153,7 @@ pub fn bench_unique_vs_duplicate_insert_duplicate() {
 pub fn bench_different_capacities_small() {
     println!("Running different_capacities (1 page, 64 table) benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(1, 64);
+        let interner = StrCache::with_capacity(1, 64);
         for s in TEST_STRINGS.iter() {
             black_box(interner.intern(black_box(s)));
         }
@@ -181,7 +165,7 @@ pub fn bench_different_capacities_small() {
 pub fn bench_different_capacities_medium() {
     println!("Running different_capacities (2 pages, 128 table) benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(2, 128);
+        let interner = StrCache::with_capacity(2, 128);
         for s in TEST_STRINGS.iter() {
             black_box(interner.intern(black_box(s)));
         }
@@ -193,7 +177,7 @@ pub fn bench_different_capacities_medium() {
 pub fn bench_different_capacities_large() {
     println!("Running different_capacities (4 pages, 256 table) benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(4, 256);
+        let interner = StrCache::with_capacity(4, 256);
         for s in TEST_STRINGS.iter() {
             black_box(interner.intern(black_box(s)));
         }
@@ -205,7 +189,7 @@ pub fn bench_different_capacities_large() {
 pub fn bench_different_capacities_xlarge() {
     println!("Running different_capacities (8 pages, 512 table) benchmark...");
     for _ in 0..100 {
-        let interner = LockFreeInterner::with_capacity(8, 512);
+        let interner = StrCache::with_capacity(8, 512);
         for s in TEST_STRINGS.iter() {
             black_box(interner.intern(black_box(s)));
         }
@@ -216,7 +200,7 @@ pub fn bench_different_capacities_xlarge() {
 
 pub fn bench_lookup_hits() {
     println!("Running lookup_hits benchmark...");
-    let interner = LockFreeInterner::with_capacity(4, 256);
+    let interner = StrCache::with_capacity(4, 256);
     // Insert only half the strings
     for (i, s) in TEST_STRINGS.iter().enumerate() {
         if i % 2 == 0 {
@@ -236,7 +220,7 @@ pub fn bench_lookup_hits() {
 
 pub fn bench_lookup_misses() {
     println!("Running lookup_misses benchmark...");
-    let interner = LockFreeInterner::with_capacity(4, 256);
+    let interner = StrCache::with_capacity(4, 256);
     // Insert only half the strings
     for (i, s) in TEST_STRINGS.iter().enumerate() {
         if i % 2 == 0 {
@@ -262,7 +246,7 @@ pub fn print_test_data_stats() {
     let avg_len = total_bytes as f64 / total_strings as f64;
 
     // Test the actual page size being used
-    let test_interner = LockFreeInterner::with_capacity(1, 64);
+    let test_interner = StrCache::with_capacity(1, 64);
     let page_sz = test_interner.page_size();
 
     println!("=== Test Data Statistics ===");
@@ -303,7 +287,6 @@ fn main() {
     // bench_interner_lookup();
     // bench_interner_insert_and_lookup();
     // bench_interner_deduplication();
-    // bench_string_resolve();
     // bench_memory_efficiency();
     // bench_unique_vs_duplicate_insert_unique();
     // bench_unique_vs_duplicate_insert_duplicate();
