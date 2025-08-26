@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::alloc::{alloc, Layout};
+use std::alloc::{alloc, dealloc, Layout};
 use std::ptr::NonNull;
 
 use std::str;
@@ -98,6 +98,19 @@ impl Chunk {
 
 }
 
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        // Free the data allocated for this chunk
+        unsafe {
+            // Use the original page alignment, not the capacity as alignment
+            // We need to reconstruct the original layout from when it was allocated
+            let page_sz = page_size(); // Could also store this in Chunk if needed
+            let layout = Layout::from_size_align_unchecked(self.cap, page_sz);
+            dealloc(self.data.as_ptr(), layout);
+        }
+    }
+}
+
 pub struct StringArena {
     page_sz: usize,
     #[allow(dead_code)]
@@ -183,6 +196,20 @@ impl StringArena {
     }
 
 
+}
+
+impl Drop for StringArena {
+    fn drop(&mut self) {
+        // Walk the linked list and free all chunks
+        let mut current = self.head;
+        while !current.is_null() {
+            unsafe {
+                let chunk = Box::from_raw(current);
+                current = chunk.next.load(Ordering::Acquire);
+                // Chunk::drop will be called automatically when the Box is dropped
+            }
+        }
+    }
 }
 
 // ========================= Jagged Hash Table ==============================
@@ -368,6 +395,20 @@ impl JaggedTable {
         // No space found; add a new segment and let caller retry
         self.append_segment();
         Err((std::ptr::null(), usize::MAX))
+    }
+}
+
+impl Drop for JaggedTable {
+    fn drop(&mut self) {
+        // Walk the linked list and free all segments
+        let mut current = self.head;
+        while !current.is_null() {
+            unsafe {
+                let segment = Box::from_raw(current);
+                current = segment.next.load(Ordering::Acquire);
+                // Segment will be dropped automatically when the Box is dropped
+            }
+        }
     }
 }
 

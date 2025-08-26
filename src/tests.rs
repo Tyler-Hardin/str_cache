@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::process::Command;
 
 // Helper: count linked chunks in the arena.
 fn count_chunks(arena: &StringArena) -> usize {
@@ -146,7 +147,7 @@ fn interner_grows_segments_without_rehashing() {
     let num_keys = 200usize;
     #[cfg(miri)]
     let num_keys = 20usize;
-    
+
     for i in 0..num_keys {
         let s = format!("key-{i:04}");
         interner.intern(&s);
@@ -183,7 +184,7 @@ fn interner_concurrent_intern_dedup() {
     let (num_keys, repeats, n_threads) = (50, 200, 8);
     #[cfg(miri)]
     let (num_keys, repeats, n_threads) = (5, 10, 2);
-    
+
     let keys: Vec<String> = (0..num_keys).map(|i| format!("K{i}")).collect();
     let barrier = Arc::new(Barrier::new(n_threads));
     let mut handles = Vec::new();
@@ -243,7 +244,7 @@ fn interner_concurrent_mix_get_and_insert() {
             let num_ops = 500usize;
             #[cfg(miri)]
             let num_ops = 50usize;
-            
+
             for i in 0..num_ops {
                 let s = format!("P{p}-{}", i % 200);
                 it.intern(&s);
@@ -262,7 +263,7 @@ fn interner_concurrent_mix_get_and_insert() {
             let num_ops = 500usize;
             #[cfg(miri)]
             let num_ops = 50usize;
-            
+
             for i in 0..num_ops {
                 let s = format!("P{}-{}", i % producers, i % 200);
                 if it.get(&s).is_some() { hits += 1; }
@@ -327,7 +328,7 @@ fn long_strings_across_many_segments() {
     let (base_size, num_strings) = (10_000, 150);
     #[cfg(miri)]
     let (base_size, num_strings) = (100, 15);
-    
+
     let base = "x".repeat(base_size);
     for i in 0..num_strings {
         let s = format!("{}-{i}", base);
@@ -336,4 +337,164 @@ fn long_strings_across_many_segments() {
     // Expect multiple chunks and multiple segments.
     assert!(count_chunks(&interner.arena) >= 2);
     assert!(segment_caps(&interner.table).len() >= 2);
+}
+
+// Helper function to get current process memory usage in bytes
+fn get_memory_usage() -> Option<u64> {
+    let output = Command::new("ps")
+        .arg("-o")
+        .arg("rss=")
+        .arg("-p")
+        .arg(&std::process::id().to_string())
+        .output()
+        .ok()?;
+
+    let rss_str = String::from_utf8_lossy(&output.stdout);
+    let rss_kb = rss_str.trim().parse::<u64>().ok()?;
+    Some(rss_kb * 1024) // Convert KB to bytes
+}
+
+#[test]
+fn interner_memory_cleanup_on_drop() {
+    // Skip this test on platforms where process memory measurement isn't reliable
+    // Also skip under Miri since it doesn't support external process execution
+    if cfg!(windows) || cfg!(miri) || get_memory_usage().is_none() {
+        return;
+    }
+
+    let _initial_memory = get_memory_usage().unwrap_or(0);
+
+    // Test with multiple iterations to ensure memory is properly freed each time
+    for iteration in 1..=3 {
+        let memory_before = get_memory_usage().unwrap_or(0);
+
+        {
+            // Create interner in a scope so it definitely goes out of scope
+            let interner = LockFreeInterner::with_capacity(8, 1024);
+
+            // Add a significant amount of data that would show leaks
+            #[cfg(not(miri))]
+            let num_strings = 5000;
+            #[cfg(miri)]
+            let num_strings = 50;
+
+            for i in 0..num_strings {
+                interner.intern(&format!("test_string_{}", i));
+                interner.intern(&format!("another_string_{}", i));
+                interner.intern(&format!("yet_another_{}", i));
+            }
+
+            // Verify the interner is actually working
+            assert!(interner.get("test_string_0").is_some());
+            assert!(interner.get("test_string_999").is_some() || num_strings <= 999);
+
+            // Force some growth by adding long strings
+            let long_string = "x".repeat(1000);
+            for i in 0..100.min(num_strings / 10) {
+                interner.intern(&format!("{}_long_{}", long_string, i));
+            }
+
+            // Interner should be dropped here when it goes out of scope
+        }
+
+        // Give the system a moment to update memory stats
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let memory_after = get_memory_usage().unwrap_or(0);
+
+        // Allow for reasonable growth due to heap fragmentation and test overhead
+        // But detect significant leaks (more than 2MB per iteration)
+        let max_acceptable_growth = 2 * 1024 * 1024; // 2MB
+        let memory_increase = memory_after.saturating_sub(memory_before);
+
+        // On the first iteration, some memory growth is normal due to allocator overhead
+        // On subsequent iterations, we should see much less growth if memory is being freed
+        let acceptable_growth = if iteration == 1 {
+            max_acceptable_growth * 2 // More lenient on first iteration
+        } else {
+            max_acceptable_growth / 2 // Stricter on subsequent iterations
+        };
+
+        assert!(
+            memory_increase < acceptable_growth,
+            "Iteration {}: Memory increase of {} bytes exceeds acceptable limit of {} bytes. \
+             This suggests a memory leak in Drop implementations.",
+            iteration,
+            memory_increase,
+            acceptable_growth
+        );
+    }
+
+    // Final check: total memory growth should be reasonable
+    let final_memory = get_memory_usage().unwrap_or(0);
+    let total_growth = final_memory.saturating_sub(_initial_memory);
+    let max_total_growth = 5 * 1024 * 1024; // 5MB total
+
+    assert!(
+        total_growth < max_total_growth,
+        "Total memory growth of {} bytes exceeds maximum acceptable growth of {} bytes. \
+         This indicates significant memory leaks.",
+        total_growth,
+        max_total_growth
+    );
+}
+
+#[test]
+fn arena_memory_cleanup_on_drop() {
+    // Skip this test on platforms where process memory measurement isn't reliable
+    // Also skip under Miri since it doesn't support external process execution
+    if cfg!(windows) || cfg!(miri) || get_memory_usage().is_none() {
+        return;
+    }
+
+    let _initial_memory = get_memory_usage().unwrap_or(0);
+
+    // Test StringArena alone without the interner wrapper
+    for iteration in 1..=3 {
+        let memory_before = get_memory_usage().unwrap_or(0);
+
+        {
+            let arena = StringArena::with_first_pages(4);
+
+            #[cfg(not(miri))]
+            let num_strings = 2000;
+            #[cfg(miri)]
+            let num_strings = 20;
+
+            // Add strings to force multiple chunk allocations
+            for i in 0..num_strings {
+                arena.append(format!("arena_test_string_{}", i).as_bytes());
+            }
+
+            // Add some large strings to force chunk growth
+            let large_string = "y".repeat(5000);
+            for i in 0..10 {
+                arena.append(format!("{}_large_{}", large_string, i).as_bytes());
+            }
+
+            // Verify we got multiple chunks
+            assert!(count_chunks(&arena) >= 2, "Expected multiple chunks for growth test");
+
+            // Arena should be dropped here
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let memory_after = get_memory_usage().unwrap_or(0);
+        let memory_increase = memory_after.saturating_sub(memory_before);
+
+        let acceptable_growth = if iteration == 1 {
+            2 * 1024 * 1024 // 2MB for first iteration
+        } else {
+            1024 * 1024 // 1MB for subsequent iterations
+        };
+
+        assert!(
+            memory_increase < acceptable_growth,
+            "Arena iteration {}: Memory increase of {} bytes exceeds acceptable limit of {} bytes.",
+            iteration,
+            memory_increase,
+            acceptable_growth
+        );
+    }
 }
