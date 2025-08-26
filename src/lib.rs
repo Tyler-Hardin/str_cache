@@ -3,10 +3,11 @@ mod tests;
 
 use std::alloc::{alloc, Layout};
 use std::ptr::NonNull;
-use std::slice;
+
 use std::str;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
+use portable_atomic::AtomicU128;
 
 #[cfg(all(unix, not(miri)))]
 fn page_size() -> usize {
@@ -22,18 +23,46 @@ fn page_size() -> usize { 4096 }
 #[cfg(miri)]
 fn page_size() -> usize { 64 }
 
+// Global constants for initial capacities
+pub const ARENA_INIT_PAGES: usize = 64;    // Initial arena size in pages
+pub const TABLE_INIT_PAGES: usize = 64;    // Initial table size in pages (converted to entries)
+
 // ========================= Arena (unchanged idea) =========================
 
 #[derive(Clone, Copy)]
-pub struct StrHandle {
-    chunk: *const Chunk,
-    off: u32,
-    len: u32,
-}
+pub struct StrHandle(*const u8);
+
 impl StrHandle {
-    #[inline] fn new(chunk: *const Chunk, off: usize, len: usize) -> Self {
-        assert!(off <= u32::MAX as usize && len <= u32::MAX as usize);
-        Self { chunk, off: off as u32, len: len as u32 }
+    #[inline]
+    fn new(ptr: *const u8) -> Self {
+        Self(ptr)
+    }
+
+    #[inline]
+    fn as_ptr(self) -> *const u8 {
+        self.0
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        unsafe { *(self.0 as *const u32) as usize }
+    }
+
+    #[inline]
+    fn as_bytes(self) -> &'static [u8] {
+        unsafe {
+            let len = self.len();
+            std::slice::from_raw_parts(self.0.add(4), len)
+        }
+    }
+}
+
+impl std::ops::Deref for StrHandle {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
 }
 
@@ -66,16 +95,7 @@ impl Chunk {
             }
         }
     }
-    #[inline] unsafe fn write_at(&self, off: usize, bytes: &[u8]) {
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.as_ptr().add(off), bytes.len());
-        }
-    }
-    #[inline] unsafe fn as_bytes<'a>(&self, off: usize, len: usize) -> &'a [u8] {
-        unsafe {
-            slice::from_raw_parts(self.data.as_ptr().add(off), len)
-        }
-    }
+
 }
 
 pub struct StringArena {
@@ -90,6 +110,12 @@ pub struct StringArena {
 unsafe impl Send for StringArena {}
 unsafe impl Sync for StringArena {}
 impl StringArena {
+    /// Create arena with default initial capacity based on global constant.
+    pub fn new() -> Arc<Self> {
+        Self::with_first_pages(ARENA_INIT_PAGES)
+    }
+
+    /// Create arena with specific initial capacity in pages.
     pub fn with_first_pages(first_pages: usize) -> Arc<Self> {
         let page_sz = page_size();
         assert!(first_pages > 0);
@@ -105,17 +131,44 @@ impl StringArena {
     pub fn append(&self, bytes: &[u8]) -> StrHandle {
         let len = bytes.len();
         assert!(len > 0);
+        assert!(len <= u32::MAX as usize, "String too long");
+
+        // Need space for length prefix (4 bytes) + string data + up to 3 bytes alignment padding
+        let content_len = 4 + len;
+        let max_total_len = content_len + 3; // Worst case: need 3 bytes for alignment
+
         loop {
             let tail = self.tail.load(Ordering::Acquire);
             let t = unsafe { &*tail };
-            if let Some(off) = t.try_reserve(len) {
-                unsafe { t.write_at(off, bytes); }
-                return StrHandle::new(tail, off, len);
+            if let Some(off) = t.try_reserve(max_total_len) {
+                // Ensure the offset is 4-byte aligned
+                let aligned_off = (off + 3) & !3;
+
+                // Verify we have enough space after alignment
+                assert!(aligned_off + content_len <= off + max_total_len);
+
+                // Write length prefix first (now properly aligned)
+                let len_bytes = (len as u32).to_le_bytes();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        len_bytes.as_ptr(),
+                        t.data.as_ptr().add(aligned_off),
+                        4
+                    );
+                    // Then write string data
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        t.data.as_ptr().add(aligned_off + 4),
+                        len
+                    );
+                }
+                // Return handle pointing to the length prefix
+                return StrHandle::new(unsafe { t.data.as_ptr().add(aligned_off) });
             }
             // grow
             let prev_pages = self.chunk_pages(t);
             let mut new_pages = Self::grow_pages(prev_pages);
-            let min_pages = len.div_ceil(self.page_sz).max(1);
+            let min_pages = max_total_len.div_ceil(self.page_sz).max(1);
             if new_pages < min_pages { new_pages = min_pages; }
             let new_chunk = unsafe { Chunk::alloc(new_pages, self.page_sz) };
             let linked = t.next.compare_exchange(
@@ -129,14 +182,7 @@ impl StringArena {
         }
     }
 
-    /// # Safety
-    /// The caller must ensure that the StrHandle is valid and points to memory
-    /// that is still allocated and contains valid UTF-8 data.
-    #[inline] pub unsafe fn get(&self, h: StrHandle) -> &str {
-        let c = unsafe { &*h.chunk };
-        let b = unsafe { c.as_bytes(h.off as usize, h.len as usize) };
-        unsafe { str::from_utf8_unchecked(b) }
-    }
+
 }
 
 // ========================= Jagged Hash Table ==============================
@@ -145,28 +191,38 @@ impl StringArena {
 // table (linear probing). Inserts probe segment 0, then 1, ...; if all
 // segments fail, we link a larger segment and retry. Reads scan all segments.
 //
-
-struct Node { #[allow(dead_code)] hash: u64, handle: StrHandle }
+// Now using AtomicU128 to pack hash+pointer inline, eliminating Node allocations.
+//
 
 struct Seg {
     cap: usize,                 // power-of-two
     mask: usize,                // cap-1
-    hashes: Box<[AtomicU64]>,   // 0 = empty; otherwise hash
-    ptrs:   Box<[AtomicPtr<Node>]>, // null = not yet published
+    slots: Box<[AtomicU128]>,   // 0 = empty; otherwise (hash << 64) | ptr
     next: AtomicPtr<Seg>,
+}
+
+impl Seg {
+    #[inline]
+    fn pack_hash_ptr(hash: u64, ptr: *const u8) -> u128 {
+        ((hash as u128) << 64) | (ptr as u64 as u128)
+    }
+
+    #[inline]
+    fn unpack_hash_ptr(packed: u128) -> (u64, *const u8) {
+        let hash = (packed >> 64) as u64;
+        let ptr = packed as u64 as *const u8;
+        (hash, ptr)
+    }
 }
 impl Seg {
     fn with_capacity_pow2(cap_pow2: usize) -> Box<Self> {
         assert!(cap_pow2.is_power_of_two());
         let n = cap_pow2;
-        let mut hashes = Vec::with_capacity(n);
-        hashes.resize_with(n, || AtomicU64::new(0));
-        let mut ptrs = Vec::with_capacity(n);
-        ptrs.resize_with(n, || AtomicPtr::new(std::ptr::null_mut()));
+        let mut slots = Vec::with_capacity(n);
+        slots.resize_with(n, || AtomicU128::new(0));
         Box::new(Seg {
             cap: n, mask: n - 1,
-            hashes: hashes.into_boxed_slice(),
-            ptrs: ptrs.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
             next: AtomicPtr::new(std::ptr::null_mut()),
         })
     }
@@ -174,34 +230,35 @@ impl Seg {
     #[inline] fn start(&self, h: u64) -> usize { (h as usize) & self.mask }
 
     /// Try to find or claim a slot for `hash`. If found equal returns Some(handle).
-    /// If an empty slot is claimed, returns Ok(index) for caller to publish Node.
+    /// If an empty slot is claimed, returns Ok(index) for caller to publish packed data.
     /// If the segment is full along the probe, returns Err to move to next segment.
     fn probe_claim_or_get<'a>(
-        &'a self, h: u64, arena: &'a StringArena, key_bytes: &[u8]
+        &'a self, h: u64, key_bytes: &[u8]
     ) -> Result<Result<usize, StrHandle>, ()> {
         let mut i = self.start(h);
         let cap = self.cap;
         let mut steps = 0usize;
         loop {
-            let seen = self.hashes[i].load(Ordering::Acquire);
-            if seen == 0 {
-                // Try to claim this slot by installing our hash.
-                if self.hashes[i].compare_exchange(0, h, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    return Ok(Ok(i)); // caller will publish Node
+            let packed = self.slots[i].load(Ordering::Acquire);
+            if packed == 0 {
+                // Empty slot - try to claim with a temporary value to reserve it
+                // We can't install the final value yet because we haven't allocated the string
+                let temp_packed = Self::pack_hash_ptr(h, std::ptr::null());
+                if self.slots[i].compare_exchange(0, temp_packed, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    return Ok(Ok(i)); // caller will update with real pointer
                 } else {
                     // lost race; continue
                 }
-            } else if seen == h {
-                // Possible match; wait for pointer publish (could be null briefly).
-                let p = self.ptrs[i].load(Ordering::Acquire);
-                if !p.is_null() {
-                    let node = unsafe { &*p };
-                    // Confirm equality without allocation.
-                    let s = unsafe { arena.get(node.handle) };
-                    if s.as_bytes() == key_bytes {
-                        return Ok(Err(node.handle));
+            } else {
+                let (slot_hash, ptr) = Self::unpack_hash_ptr(packed);
+                if slot_hash == h && !ptr.is_null() {
+                    // Potential match - check string equality
+                    let handle = StrHandle::new(ptr);
+                    if handle.as_bytes() == key_bytes {
+                        return Ok(Err(handle));
                     }
                 }
+                // Not a match, continue probing
             }
             i = (i + 1) & self.mask;
             steps += 1;
@@ -264,15 +321,15 @@ impl JaggedTable {
     }
 
     /// Try to find existing or reserve a slot in any segment; if none, append segment and retry.
-    fn intern_or_reserve<'a>(
-        &'a self, h: u64, arena: &'a StringArena, key_bytes: &[u8]
+    fn intern_or_reserve(
+        &self, h: u64, key_bytes: &[u8]
     ) -> Result<StrHandle, (/*seg*/ *const Seg, /*idx*/ usize)> {
         // Probe segments in order: 0,1,2,...
         let mut found_reserve: Option<(*const Seg, usize)> = None;
 
         self.for_each_segment(|seg| {
             if found_reserve.is_some() { return; }
-            match seg.probe_claim_or_get(h, arena, key_bytes) {
+            match seg.probe_claim_or_get(h, key_bytes) {
                 Ok(Err(_handle)) => { found_reserve = Some((std::ptr::null(), usize::MAX)); /* marker for found */ }
                 Ok(Ok(idx))     => { found_reserve = Some((seg as *const Seg, idx)); }
                 Err(())         => { /* this seg is full along probe; continue */ }
@@ -289,16 +346,13 @@ impl JaggedTable {
                     let mut i = seg.start(h);
                     let mut steps = 0usize;
                     loop {
-                        let seen = seg.hashes[i].load(Ordering::Acquire);
-                        if seen == 0 { break; }
-                        if seen == h {
-                            let p = seg.ptrs[i].load(Ordering::Acquire);
-                            if !p.is_null() {
-                                let node = unsafe { &*p };
-                                let s = unsafe { arena.get(node.handle) };
-                                if s.as_bytes() == key_bytes {
-                                    ret = Some(node.handle); break;
-                                }
+                        let packed = seg.slots[i].load(Ordering::Acquire);
+                        if packed == 0 { break; }
+                        let (slot_hash, ptr) = Seg::unpack_hash_ptr(packed);
+                        if slot_hash == h && !ptr.is_null() {
+                            let handle = StrHandle::new(ptr);
+                            if handle.as_bytes() == key_bytes {
+                                ret = Some(handle); break;
                             }
                         }
                         i = (i + 1) & seg.mask;
@@ -307,7 +361,7 @@ impl JaggedTable {
                 });
                 return Ok(ret.expect("handle must exist"));
             } else {
-                return Err((seg_ptr, idx)); // caller publishes Node here
+                return Err((seg_ptr, idx)); // caller publishes packed data here
             }
         }
 
@@ -332,11 +386,25 @@ pub struct LockFreeInterner {
     table: JaggedTable,
 }
 impl LockFreeInterner {
+    /// Create interner with default initial capacities based on global constants.
+    pub fn new() -> Self {
+        Self::with_capacity(ARENA_INIT_PAGES, Self::table_pages_to_entries(TABLE_INIT_PAGES))
+    }
+
+    /// Create interner with specific initial capacities.
     pub fn with_capacity(first_pages: usize, first_table_cap: usize) -> Self {
         Self {
             arena: StringArena::with_first_pages(first_pages),
             table: JaggedTable::with_capacity_pow2(first_table_cap),
         }
+    }
+
+    /// Convert table pages to a reasonable number of hash table entries.
+    /// Each AtomicU128 is 16 bytes, so we fit page_size / 16 entries per page.
+    fn table_pages_to_entries(pages: usize) -> usize {
+        let page_sz = page_size();
+        let entries_per_page = page_sz / std::mem::size_of::<portable_atomic::AtomicU128>();
+        (pages * entries_per_page).max(64) // Ensure minimum of 64 entries
     }
 
     /// Insert-or-get. Never moves existing entries; grows by linking a new segment when needed.
@@ -345,20 +413,20 @@ impl LockFreeInterner {
         let h = default_hash(bytes);
 
         loop {
-            match self.table.intern_or_reserve(h, &self.arena, bytes) {
+            match self.table.intern_or_reserve(h, bytes) {
                 Ok(handle) => return handle, // already present
                 Err((seg_ptr, idx)) => {
                     if seg_ptr.is_null() {
                         // A new segment was appended; retry the whole process.
                         continue;
                     }
-                    // We own (seg, idx): append bytes first, then publish Node
+                    // We own (seg, idx): append bytes first, then publish packed data
                     let handle = self.arena.append(bytes);
-                    let node = Box::new(Node { hash: h, handle });
-                    let raw = Box::into_raw(node);
-                    // Safe publication: pointer after data is written
+                    let packed = Seg::pack_hash_ptr(h, handle.as_ptr());
+
+                    // Safe publication: atomically update from temporary to final value
                     let seg = unsafe { &*seg_ptr };
-                    seg.ptrs[idx].store(raw, Ordering::Release);
+                    seg.slots[idx].store(packed, Ordering::Release);
                     return handle;
                 }
             }
@@ -369,7 +437,6 @@ impl LockFreeInterner {
     pub fn get(&self, s: &str) -> Option<StrHandle> {
         let bytes = s.as_bytes();
         let h = default_hash(bytes);
-        let arena = &self.arena;
 
         let mut found: Option<StrHandle> = None;
         self.table.for_each_segment(|seg| {
@@ -377,14 +444,13 @@ impl LockFreeInterner {
             let mut i = seg.start(h);
             let mut steps = 0usize;
             loop {
-                let seen = seg.hashes[i].load(Ordering::Acquire);
-                if seen == 0 { break; } // empty -> not in this seg
-                if seen == h {
-                    let p = seg.ptrs[i].load(Ordering::Acquire);
-                    if !p.is_null() {
-                        let node = unsafe { &*p };
-                        let existing = unsafe { arena.get(node.handle) };
-                        if existing.as_bytes() == bytes { found = Some(node.handle); break; }
+                let packed = seg.slots[i].load(Ordering::Acquire);
+                if packed == 0 { break; } // empty -> not in this seg
+                let (slot_hash, ptr) = Seg::unpack_hash_ptr(packed);
+                if slot_hash == h && !ptr.is_null() {
+                    let handle = StrHandle::new(ptr);
+                    if handle.as_bytes() == bytes {
+                        found = Some(handle); break;
                     }
                 }
                 i = (i + 1) & seg.mask;
@@ -395,12 +461,13 @@ impl LockFreeInterner {
     }
 
     /// Zero-copy resolve.
-    /// 
+    ///
     /// # Safety
     /// The caller must ensure that the StrHandle is valid and points to memory
     /// that is still allocated and contains valid UTF-8 data.
-    #[inline] pub unsafe fn resolve(&self, h: StrHandle) -> &str { 
-        unsafe { self.arena.get(h) }
+    #[inline] pub unsafe fn resolve(&self, h: StrHandle) -> &str {
+        // Safety: The caller guarantees the handle is valid and points to live data
+        unsafe { std::str::from_utf8_unchecked(h.as_bytes()) }
     }
 
     /// Get the page size used by the internal arena (for debugging/benchmarking).

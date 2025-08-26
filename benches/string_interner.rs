@@ -51,19 +51,24 @@ fn bench_string_clone(c: &mut Criterion) {
 
 fn bench_interner_insert(c: &mut Criterion) {
     c.bench_function("interner_insert_10k", |b| {
-        b.iter(|| {
-            let interner = LockFreeInterner::with_capacity(4, 256);
-            for s in TEST_STRINGS.iter() {
-                black_box(interner.intern(black_box(s)));
-            }
-            black_box(interner)
-        })
+        b.iter_batched(
+            // Setup: create fresh interner (not timed)
+            || LockFreeInterner::new(),
+            // Benchmark: only insertion operations (timed)
+            |interner| {
+                for s in TEST_STRINGS.iter() {
+                    black_box(interner.intern(black_box(s)));
+                }
+                black_box(interner)
+            },
+            criterion::BatchSize::SmallInput
+        )
     });
 }
 
 fn bench_interner_lookup(c: &mut Criterion) {
     // Pre-populate interner
-    let interner = LockFreeInterner::with_capacity(4, 256);
+    let interner = LockFreeInterner::new();
     for s in TEST_STRINGS.iter() {
         interner.intern(s);
     }
@@ -80,7 +85,7 @@ fn bench_interner_lookup(c: &mut Criterion) {
 fn bench_interner_insert_and_lookup(c: &mut Criterion) {
     c.bench_function("interner_insert_and_lookup_10k", |b| {
         b.iter(|| {
-            let interner = LockFreeInterner::with_capacity(4, 256);
+            let interner = LockFreeInterner::new();
 
             // Insert phase
             for s in TEST_STRINGS.iter() {
@@ -99,24 +104,27 @@ fn bench_interner_insert_and_lookup(c: &mut Criterion) {
 
 fn bench_interner_deduplication(c: &mut Criterion) {
     c.bench_function("interner_deduplication_efficiency", |b| {
-        b.iter(|| {
-            let interner = LockFreeInterner::with_capacity(4, 256);
-
-            // Insert duplicates multiple times
-            for _ in 0..5 {
-                for s in TEST_STRINGS.iter() {
-                    black_box(interner.intern(black_box(s)));
+        b.iter_batched(
+            // Setup: create fresh interner (not timed)
+            || LockFreeInterner::new(),
+            // Benchmark: only deduplication operations (timed)
+            |interner| {
+                // Insert duplicates multiple times
+                for _ in 0..5 {
+                    for s in TEST_STRINGS.iter() {
+                        black_box(interner.intern(black_box(s)));
+                    }
                 }
-            }
-
-            black_box(interner)
-        })
+                black_box(interner)
+            },
+            criterion::BatchSize::SmallInput
+        )
     });
 }
 
 fn bench_string_resolve(c: &mut Criterion) {
     // Pre-populate interner and collect handles
-    let interner = LockFreeInterner::with_capacity(4, 256);
+    let interner = LockFreeInterner::new();
     let handles: Vec<_> = TEST_STRINGS
         .iter()
         .map(|s| interner.intern(s))
@@ -140,7 +148,7 @@ fn bench_memory_efficiency(c: &mut Criterion) {
             let standard: Vec<String> = TEST_STRINGS.clone();
 
             // Interner approach: Vec of handles
-            let interner = LockFreeInterner::with_capacity(4, 256);
+            let interner = LockFreeInterner::new();
             let interned: Vec<_> = TEST_STRINGS
                 .iter()
                 .map(|s| interner.intern(s))
@@ -156,24 +164,30 @@ fn bench_unique_vs_duplicate_insert(c: &mut Criterion) {
 
     // Benchmark inserting unique strings
     group.bench_function("unique_strings", |b| {
-        b.iter(|| {
-            let interner = LockFreeInterner::with_capacity(4, 256);
-            for s in UNIQUE_STRINGS.iter() {
-                black_box(interner.intern(black_box(s)));
-            }
-            black_box(interner)
-        })
+        b.iter_batched(
+            || LockFreeInterner::new(),
+            |interner| {
+                for s in UNIQUE_STRINGS.iter() {
+                    black_box(interner.intern(black_box(s)));
+                }
+                black_box(interner)
+            },
+            criterion::BatchSize::SmallInput
+        )
     });
 
     // Benchmark inserting many duplicates
     group.bench_function("duplicate_strings", |b| {
-        b.iter(|| {
-            let interner = LockFreeInterner::with_capacity(4, 256);
-            for s in TEST_STRINGS.iter() {
-                black_box(interner.intern(black_box(s)));
-            }
-            black_box(interner)
-        })
+        b.iter_batched(
+            || LockFreeInterner::new(),
+            |interner| {
+                for s in TEST_STRINGS.iter() {
+                    black_box(interner.intern(black_box(s)));
+                }
+                black_box(interner)
+            },
+            criterion::BatchSize::SmallInput
+        )
     });
 
     group.finish();
@@ -182,18 +196,23 @@ fn bench_unique_vs_duplicate_insert(c: &mut Criterion) {
 fn bench_different_capacities(c: &mut Criterion) {
     let mut group = c.benchmark_group("initial_capacity");
 
-    for &(pages, table_cap) in &[(1, 64), (2, 128), (4, 256), (8, 512)] {
+    for pages in &[1, 2, 4, 8, 16, 32, 64, 128, 256] {
+        let pages = *pages;
+        let table_cap = pages * 256;
         group.bench_with_input(
             format!("pages_{}_table_{}", pages, table_cap),
             &(pages, table_cap),
             |b, &(p, t)| {
-                b.iter(|| {
-                    let interner = LockFreeInterner::with_capacity(p, t);
-                    for s in TEST_STRINGS.iter() {
-                        black_box(interner.intern(black_box(s)));
-                    }
-                    black_box(interner)
-                })
+                b.iter_batched(
+                    || LockFreeInterner::with_capacity(p, t),
+                    |interner| {
+                        for s in TEST_STRINGS.iter() {
+                            black_box(interner.intern(black_box(s)));
+                        }
+                        black_box(interner)
+                    },
+                    criterion::BatchSize::SmallInput
+                )
             },
         );
     }
@@ -202,7 +221,7 @@ fn bench_different_capacities(c: &mut Criterion) {
 }
 
 fn bench_lookup_miss_vs_hit(c: &mut Criterion) {
-    let interner = LockFreeInterner::with_capacity(4, 256);
+    let interner = LockFreeInterner::new();
     // Insert only half the strings
     for (i, s) in TEST_STRINGS.iter().enumerate() {
         if i % 2 == 0 {
@@ -246,7 +265,7 @@ fn print_test_data_stats() {
     let avg_len = total_bytes as f64 / total_strings as f64;
 
     // Test the actual page size being used
-    let test_interner = LockFreeInterner::with_capacity(1, 64);
+    let test_interner = LockFreeInterner::new();
     let page_sz = test_interner.page_size();
 
     println!("=== Test Data Statistics ===");

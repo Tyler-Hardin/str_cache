@@ -43,23 +43,20 @@ fn arena_basic_append_and_resolve_zero_copy() {
     let h1 = arena.append("hello".as_bytes());
     let h2 = arena.append("world".as_bytes());
 
-    unsafe {
-        let s1 = arena.get(h1);
-        let s2 = arena.get(h2);
-        assert_eq!(s1, "hello");
-        assert_eq!(s2, "world");
-    }
+    // Now we can use the handle directly via Deref
+    let s1: &str = &*h1;
+    let s2: &str = &*h2;
+    assert_eq!(s1, "hello");
+    assert_eq!(s2, "world");
 
     // Append duplicate and ensure pointer equality (same bytes region not guaranteed,
     // but interner would ensure dedup; here the arena only appends).
     let h3 = arena.append("hello".as_bytes());
-    unsafe {
-        let s1 = arena.get(h1);
-        let s3 = arena.get(h3);
-        assert_eq!(s1, s3);
-        // They are distinct copies in the arena (no dedupe at arena layer); ptrs differ.
-        assert!(!std::ptr::eq(s1.as_ptr(), s3.as_ptr()));
-    }
+    let s1: &str = &*h1;
+    let s3: &str = &*h3;
+    assert_eq!(s1, s3);
+    // They are distinct copies in the arena (no dedupe at arena layer); ptrs differ.
+    assert!(!std::ptr::eq(s1.as_ptr(), s3.as_ptr()));
 }
 
 #[test]
@@ -103,12 +100,10 @@ fn arena_grows_by_pages_rule_and_min_pages_for_large_string() {
     // And it should be >= 4 pages (since huge ~ 3.5 pages)
     assert!(last_ref.cap / ps >= 4);
 
-    unsafe {
-        let s = arena.get(h);
-        assert_eq!(s.as_bytes().len(), huge.len());
-        // Sanity check contents.
-        assert!(s.as_bytes().iter().all(|&b| b == b'X'));
-    }
+    let s: &str = &*h;
+    assert_eq!(s.as_bytes().len(), huge.len());
+    // Sanity check contents.
+    assert!(s.as_bytes().iter().all(|&b| b == b'X'));
 
     // Total capacity increased as expected.
     assert!(total_chunk_bytes(&arena) >= ps * (1 + 2 + 4));
